@@ -89,20 +89,62 @@ error_fd:
 	return false;
 }
 
+// I915_FORMAT_MOD_4_TILED may not be defined in older drm_fourcc.h
+#ifndef I915_FORMAT_MOD_4_TILED
+#define I915_FORMAT_MOD_4_TILED fourcc_mod_code(INTEL, 9)
+#endif
+
+// Returns true if the modifier uses CCS (Color Compression Surface).
+// CCS buffers have an auxiliary compression plane that not all consumers
+// can handle (e.g. VA-API encode rejects CCS_CC variants).
+static bool modifier_has_ccs(uint64_t modifier) {
+	if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID) {
+		return false;
+	}
+	uint8_t vendor = (modifier >> 56) & 0xff;
+	if (vendor != DRM_FORMAT_MOD_VENDOR_INTEL) {
+		return false;
+	}
+	switch (modifier) {
+	case I915_FORMAT_MOD_X_TILED:
+	case I915_FORMAT_MOD_Y_TILED:
+	case I915_FORMAT_MOD_Yf_TILED:
+	case I915_FORMAT_MOD_4_TILED:
+		return false;  // tiled without CCS — safe for all consumers
+	default:
+		return true;   // CCS variant — filter out
+	}
+}
+
 static struct wlr_gbm_buffer *create_buffer(struct wlr_gbm_allocator *alloc,
 		int width, int height, const struct wlr_drm_format *format) {
 	struct gbm_device *gbm_device = alloc->gbm_device;
 
 	assert(format->len > 0);
 
+	// Filter out CCS modifiers — their auxiliary compression planes are
+	// not importable by all consumers (e.g. VA-API encode).
+	uint64_t filtered[format->len];
+	size_t filtered_len = 0;
+	for (size_t i = 0; i < format->len; i++) {
+		if (!modifier_has_ccs(format->modifiers[i])) {
+			filtered[filtered_len++] = format->modifiers[i];
+		}
+	}
+	if (filtered_len == 0) {
+		// All modifiers were CCS — fall back to implicit
+		filtered[0] = DRM_FORMAT_MOD_INVALID;
+		filtered_len = 1;
+	}
+
 	bool has_modifier = true;
 	uint64_t fallback_modifier = DRM_FORMAT_MOD_INVALID;
 	struct gbm_bo *bo = gbm_bo_create_with_modifiers(gbm_device, width, height,
-		format->format, format->modifiers, format->len);
+		format->format, filtered, filtered_len);
 	if (bo == NULL) {
 		uint32_t usage = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
-		if (format->len == 1 &&
-				format->modifiers[0] == DRM_FORMAT_MOD_LINEAR) {
+		if (filtered_len == 1 &&
+				filtered[0] == DRM_FORMAT_MOD_LINEAR) {
 			usage |= GBM_BO_USE_LINEAR;
 			fallback_modifier = DRM_FORMAT_MOD_LINEAR;
 		} else if (!wlr_drm_format_has(format, DRM_FORMAT_MOD_INVALID)) {
